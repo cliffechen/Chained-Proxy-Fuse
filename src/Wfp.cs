@@ -77,7 +77,7 @@ namespace ChainedProxyFuse
         static readonly Guid CondAppId = new Guid("d78e1e87-8644-4ea5-9437-d809ecefc971");      // FWPM_CONDITION_ALE_APP_ID
         static readonly Guid CondRemoteAddr = new Guid("b235ae9a-1d64-49b8-a44c-5ff3d9095045"); // FWPM_CONDITION_IP_REMOTE_ADDRESS
         static readonly Guid SubKey = new Guid("6f1a3c52-9b0e-4d7a-8e21-c0ffee000100");
-        const int KindBypass = 1, KindTrip = 2, MaxPerKind = 64;
+        const int KindBypass = 1, KindTrip = 2, KindProbe = 3, MaxPerKind = 64;
         const uint FlagPersistent = 1, FlagClearActionRight = 8;
         const uint ActionBlock = 0x1001, ActionPermit = 0x1002;
         const uint TypeUint8 = 1, TypeUint32 = 3, TypeBytes16 = 11, TypeBlob = 12, TypeRange = 0x102;
@@ -121,6 +121,22 @@ namespace ChainedProxyFuse
             Txn(eng => { EnsureSubLayer(eng); SetTrip(eng, on, allowIps); return 0; });
         }
 
+        // 自动恢复前要验证“浏览器那条路”，可总闸拉着谁也出不去：只给 curl 临时开条缝，查完就关。
+        // 用软放行（不带 FlagClearActionRight），真实网卡上仍会被门禁拦住；也不设持久，万一没关掉，重启就没了。
+        public static void SetProbeHole(bool on, string exe)
+        {
+            Txn(eng =>
+            {
+                RemoveKind(eng, KindProbe);
+                if (!on) return 0;
+                IntPtr blob;
+                Check(FwpmGetAppIdFromFileName0(exe, out blob), "FwpmGetAppIdFromFileName");
+                try { AddFilter(eng, Key(KindProbe, 0), "CPF-Probe", LayerV4, new[] { new Cond { field = CondAppId, match = MatchEqual, type = TypeBlob, value = blob } }, ActionPermit, 14, 0); }
+                finally { FwpmFreeMemory0(ref blob); }
+                return 0;
+            });
+        }
+
         public static bool TripOn()
         {
             try
@@ -140,7 +156,7 @@ namespace ChainedProxyFuse
         {
             Txn(eng =>
             {
-                RemoveKind(eng, KindBypass); RemoveKind(eng, KindTrip);
+                RemoveKind(eng, KindBypass); RemoveKind(eng, KindTrip); RemoveKind(eng, KindProbe);
                 var k = SubKey; FwpmSubLayerDeleteByKey0(eng, ref k);
                 return 0;
             });
@@ -189,7 +205,7 @@ namespace ChainedProxyFuse
         // 总闸：所有网卡上，除局域网/白名单外的地址一律拦截（权重 1）
         static void SetTrip(IntPtr eng, bool on, IEnumerable<string> allowIps)
         {
-            RemoveKind(eng, KindTrip);
+            RemoveKind(eng, KindTrip); RemoveKind(eng, KindProbe);
             if (!on) return;
             var mem = new List<IntPtr>();
             try
